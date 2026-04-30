@@ -188,11 +188,47 @@ func (p *Provider) buildRequestBody(
 		}
 	}
 
+	// Response format: forwards the OpenAI-compatible response_format field.
+	// Accepts either a map (e.g. {"type": "json_object"} or json_schema with
+	// schema details) or a string shorthand for the type. Most OpenAI-compatible
+	// providers support at least {"type": "json_object"}; json_schema support
+	// varies by provider and model.
+	if rf := normalizeResponseFormat(options["response_format"]); rf != nil {
+		requestBody["response_format"] = rf
+	}
+
 	// Merge extra body fields configured per-provider/model.
 	// These are injected last so they take precedence over defaults.
 	maps.Copy(requestBody, p.extraBody)
 
 	return requestBody
+}
+
+// normalizeResponseFormat coerces a caller-supplied response_format option
+// into the object shape the OpenAI Chat Completions API expects. A bare
+// string is treated as a shorthand for {"type": <string>}; a map is passed
+// through after a shallow copy. Returns nil for unrecognized or empty input
+// so the field is omitted from the request.
+func normalizeResponseFormat(raw any) map[string]any {
+	switch v := raw.(type) {
+	case nil:
+		return nil
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return nil
+		}
+		return map[string]any{"type": s}
+	case map[string]any:
+		if len(v) == 0 {
+			return nil
+		}
+		out := make(map[string]any, len(v))
+		maps.Copy(out, v)
+		return out
+	default:
+		return nil
+	}
 }
 
 func (p *Provider) applyCustomHeaders(req *http.Request) {

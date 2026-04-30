@@ -1674,3 +1674,244 @@ func TestSerializeMessages_StripsSystemParts(t *testing.T) {
 		t.Fatal("system_parts should not appear in serialized output")
 	}
 }
+
+// chatCaptureBody runs a single Chat call against a captured-body test server
+// and returns the decoded request body for response_format assertions.
+func chatCaptureBody(t *testing.T, options map[string]any) map[string]any {
+	t.Helper()
+	var requestBody map[string]any
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&requestBody); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		resp := map[string]any{
+			"choices": []map[string]any{
+				{
+					"message":       map[string]any{"content": "ok"},
+					"finish_reason": "stop",
+				},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(resp)
+	}))
+	defer server.Close()
+
+	p := NewProvider("key", server.URL, "")
+	_, err := p.Chat(
+		t.Context(),
+		[]Message{{Role: "user", Content: "hi"}},
+		nil,
+		"gpt-4o",
+		options,
+	)
+	if err != nil {
+		t.Fatalf("Chat() error = %v", err)
+	}
+	return requestBody
+}
+
+func TestProviderChat_ResponseFormatJSONObject(t *testing.T) {
+	body := chatCaptureBody(t, map[string]any{
+		"response_format": map[string]any{"type": "json_object"},
+	})
+
+	rf, ok := body["response_format"].(map[string]any)
+	if !ok {
+		t.Fatalf("response_format is %T, want map[string]any", body["response_format"])
+	}
+	if rf["type"] != "json_object" {
+		t.Fatalf("response_format.type = %v, want json_object", rf["type"])
+	}
+}
+
+func TestProviderChat_ResponseFormatJSONSchema(t *testing.T) {
+	schema := map[string]any{
+		"name":   "person",
+		"strict": true,
+		"schema": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name": map[string]any{"type": "string"},
+				"age":  map[string]any{"type": "integer"},
+			},
+			"required":             []any{"name", "age"},
+			"additionalProperties": false,
+		},
+	}
+	body := chatCaptureBody(t, map[string]any{
+		"response_format": map[string]any{
+			"type":        "json_schema",
+			"json_schema": schema,
+		},
+	})
+
+	rf, ok := body["response_format"].(map[string]any)
+	if !ok {
+		t.Fatalf("response_format is %T, want map[string]any", body["response_format"])
+	}
+	if rf["type"] != "json_schema" {
+		t.Fatalf("response_format.type = %v, want json_schema", rf["type"])
+	}
+	gotSchema, ok := rf["json_schema"].(map[string]any)
+	if !ok {
+		t.Fatalf("json_schema is %T, want map[string]any", rf["json_schema"])
+	}
+	if gotSchema["name"] != "person" {
+		t.Fatalf("json_schema.name = %v, want person", gotSchema["name"])
+	}
+	if gotSchema["strict"] != true {
+		t.Fatalf("json_schema.strict = %v, want true", gotSchema["strict"])
+	}
+}
+
+func TestProviderChat_ResponseFormatStringShorthand(t *testing.T) {
+	body := chatCaptureBody(t, map[string]any{
+		"response_format": "json_object",
+	})
+
+	rf, ok := body["response_format"].(map[string]any)
+	if !ok {
+		t.Fatalf("response_format is %T, want map[string]any", body["response_format"])
+	}
+	if rf["type"] != "json_object" {
+		t.Fatalf("response_format.type = %v, want json_object", rf["type"])
+	}
+}
+
+func TestProviderChat_ResponseFormatOmittedWhenAbsent(t *testing.T) {
+	body := chatCaptureBody(t, nil)
+	if _, exists := body["response_format"]; exists {
+		t.Fatalf("response_format should be omitted when not requested, got %v", body["response_format"])
+	}
+}
+
+func TestProviderChat_ResponseFormatIgnoresEmptyAndInvalidValues(t *testing.T) {
+	tests := []struct {
+		name  string
+		value any
+	}{
+		{"empty string", ""},
+		{"whitespace string", "   "},
+		{"empty map", map[string]any{}},
+		{"unsupported type", 42},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := chatCaptureBody(t, map[string]any{"response_format": tt.value})
+			if _, exists := body["response_format"]; exists {
+				t.Fatalf("response_format should be omitted for %s, got %v", tt.name, body["response_format"])
+			}
+		})
+	}
+}
+
+func TestProviderChat_ResponseFormatExtraBodyOverrides(t *testing.T) {
+	var requestBody map[string]any
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&requestBody); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		resp := map[string]any{
+			"choices": []map[string]any{
+				{
+					"message":       map[string]any{"content": "ok"},
+					"finish_reason": "stop",
+				},
+			},
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(resp)
+	}))
+	defer server.Close()
+
+	p := NewProvider("key", server.URL, "", WithExtraBody(map[string]any{
+		"response_format": map[string]any{"type": "text"},
+	}))
+
+	_, err := p.Chat(
+		t.Context(),
+		[]Message{{Role: "user", Content: "hi"}},
+		nil,
+		"gpt-4o",
+		map[string]any{"response_format": map[string]any{"type": "json_object"}},
+	)
+	if err != nil {
+		t.Fatalf("Chat() error = %v", err)
+	}
+
+	rf, ok := requestBody["response_format"].(map[string]any)
+	if !ok {
+		t.Fatalf("response_format is %T, want map[string]any", requestBody["response_format"])
+	}
+	// ExtraBody is merged last and takes precedence over options.
+	if rf["type"] != "text" {
+		t.Fatalf("response_format.type = %v, want text (from extraBody)", rf["type"])
+	}
+}
+
+func TestProviderChatStream_ResponseFormatForwarded(t *testing.T) {
+	var requestBody map[string]any
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&requestBody); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"{}\"},\"finish_reason\":\"stop\"}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+
+	p := NewProvider("key", server.URL, "")
+	_, err := p.ChatStream(
+		t.Context(),
+		[]Message{{Role: "user", Content: "hi"}},
+		nil,
+		"gpt-4o",
+		map[string]any{"response_format": map[string]any{"type": "json_object"}},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("ChatStream() error = %v", err)
+	}
+
+	rf, ok := requestBody["response_format"].(map[string]any)
+	if !ok {
+		t.Fatalf("response_format is %T, want map[string]any", requestBody["response_format"])
+	}
+	if rf["type"] != "json_object" {
+		t.Fatalf("response_format.type = %v, want json_object", rf["type"])
+	}
+}
+
+func TestNormalizeResponseFormat(t *testing.T) {
+	if got := normalizeResponseFormat(nil); got != nil {
+		t.Fatalf("nil input = %v, want nil", got)
+	}
+	if got := normalizeResponseFormat(""); got != nil {
+		t.Fatalf("empty string = %v, want nil", got)
+	}
+	if got := normalizeResponseFormat("  json_object  "); got["type"] != "json_object" {
+		t.Fatalf("trimmed string type = %v, want json_object", got["type"])
+	}
+	if got := normalizeResponseFormat(map[string]any{}); got != nil {
+		t.Fatalf("empty map = %v, want nil", got)
+	}
+	if got := normalizeResponseFormat(123); got != nil {
+		t.Fatalf("int input = %v, want nil", got)
+	}
+
+	// Map input should be shallow-copied so caller mutations don't leak through.
+	src := map[string]any{"type": "json_object"}
+	got := normalizeResponseFormat(src)
+	src["type"] = "text"
+	if got["type"] != "json_object" {
+		t.Fatalf("normalized map.type = %v, want json_object (caller mutation leaked)", got["type"])
+	}
+}
